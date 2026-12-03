@@ -38,9 +38,9 @@ def tracer_provider(
     in_memory_span_exporter: InMemorySpanExporter,
 ) -> trace_api.TracerProvider:
     tracer_provider = trace_sdk.TracerProvider()
+    tracer_provider.add_span_processor(OpenInferenceSpanProcessor())
     span_processor = SimpleSpanProcessor(span_exporter=in_memory_span_exporter)
     tracer_provider.add_span_processor(span_processor=span_processor)
-    tracer_provider.add_span_processor(OpenInferenceSpanProcessor())
     return tracer_provider
 
 

@@ -6,6 +6,7 @@ from typing import Any, List, Mapping, Optional, Sequence, Union, cast
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.util.types import AttributeValue
 from pydantic import BaseModel
@@ -25,7 +26,10 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import RequestUsage
 
+from openinference.instrumentation import TraceConfig
+from openinference.instrumentation.pydantic_ai import OpenInferenceSpanProcessor
 from openinference.semconv.trace import (
+    EmbeddingAttributes,
     MessageAttributes,
     MessageContentAttributes,
     OpenInferenceLLMProviderValues,
@@ -36,6 +40,74 @@ from openinference.semconv.trace import (
     ToolAttributes,
     ToolCallAttributes,
 )
+
+
+@pytest.mark.parametrize("mode", ["inputs", "environment", "outputs", "disabled"])
+def test_chat_trace_config(
+    mode: str, monkeypatch: pytest.MonkeyPatch, in_memory_span_exporter: InMemorySpanExporter
+) -> None:
+    if mode == "environment":
+        monkeypatch.setenv("OPENINFERENCE_HIDE_INPUTS", "true")
+        processor = OpenInferenceSpanProcessor()
+    else:
+        config = TraceConfig(hide_inputs=mode == "inputs", hide_outputs=mode == "outputs")
+        processor = OpenInferenceSpanProcessor(config=config)
+    provider = TracerProvider()
+    provider.add_span_processor(processor)
+    provider.add_span_processor(SimpleSpanProcessor(in_memory_span_exporter))
+    with provider.get_tracer(__name__).start_as_current_span("chat") as span:
+        span.set_attribute("gen_ai.operation.name", "chat")
+        for direction, role, content in [
+            ("input", "user", "prompt"),
+            ("output", "assistant", "reply"),
+        ]:
+            span.set_attribute(
+                f"gen_ai.{direction}.messages",
+                json.dumps([{"role": role, "parts": [{"type": "text", "content": content}]}]),
+            )
+        span.set_attribute(
+            f"{SpanAttributes.LLM_INPUT_MESSAGES}.0.{MessageAttributes.MESSAGE_ROLE}", "user"
+        )
+        span.set_status(trace.StatusCode.ERROR)
+    (finished,) = in_memory_span_exporter.get_finished_spans()
+    attrs = finished.attributes
+    assert attrs is not None
+    assert finished.status.status_code == trace.StatusCode.ERROR
+    if mode in ("inputs", "environment"):
+        assert attrs[SpanAttributes.INPUT_VALUE] == "__REDACTED__"
+        assert SpanAttributes.INPUT_MIME_TYPE not in attrs
+        assert not any(key.startswith(f"{SpanAttributes.LLM_INPUT_MESSAGES}.") for key in attrs)
+    else:
+        assert attrs[SpanAttributes.INPUT_VALUE] == "prompt"
+    assert attrs[SpanAttributes.OUTPUT_VALUE] == ("__REDACTED__" if mode == "outputs" else "reply")
+
+
+@pytest.mark.parametrize("hide_vectors", [True, False])
+def test_embedding_trace_config(
+    hide_vectors: bool, in_memory_span_exporter: InMemorySpanExporter
+) -> None:
+    config = TraceConfig(
+        hide_embeddings_vectors=hide_vectors, hide_embeddings_text=not hide_vectors
+    )
+    provider = TracerProvider()
+    provider.add_span_processor(OpenInferenceSpanProcessor(config=config))
+    provider.add_span_processor(SimpleSpanProcessor(in_memory_span_exporter))
+    with provider.get_tracer(__name__).start_as_current_span("embed") as span:
+        span.set_attribute("gen_ai.operation.name", "embeddings")
+        span.set_attribute("inputs", '["prompt"]')
+        span.set_attribute("embeddings", "[[0.5]]")
+    (finished,) = in_memory_span_exporter.get_finished_spans()
+    attrs = finished.attributes
+    assert attrs is not None
+    assert (
+        attrs[SpanAttributes.OPENINFERENCE_SPAN_KIND] == OpenInferenceSpanKindValues.EMBEDDING.value
+    )
+    assert attrs[
+        f"{SpanAttributes.EMBEDDING_EMBEDDINGS}.0.{EmbeddingAttributes.EMBEDDING_VECTOR}"
+    ] == ("__REDACTED__" if hide_vectors else [0.5])
+    assert attrs[
+        f"{SpanAttributes.EMBEDDING_EMBEDDINGS}.0.{EmbeddingAttributes.EMBEDDING_TEXT}"
+    ] == ("prompt" if hide_vectors else "__REDACTED__")
 
 
 @pytest.mark.vcr

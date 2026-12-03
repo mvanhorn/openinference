@@ -5,6 +5,7 @@ from opentelemetry.context import Context
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from opentelemetry.trace import Span, Status, StatusCode
 
+from openinference.instrumentation import TraceConfig
 from openinference.instrumentation.pydantic_ai.semantic_conventions import get_attributes
 from openinference.instrumentation.pydantic_ai.utils import SpanFilter, should_export_span
 
@@ -22,6 +23,8 @@ class OpenInferenceSpanProcessor(SpanProcessor):
 
     Args:
         span_filter: Optional filter function to determine if a span should be processed
+
+        config: Trace configuration for masking generated OpenInference attributes.
 
     Example:
         ```python
@@ -43,7 +46,10 @@ class OpenInferenceSpanProcessor(SpanProcessor):
         ```
     """
 
-    def __init__(self, span_filter: Optional[SpanFilter] = None):
+    def __init__(
+        self, span_filter: Optional[SpanFilter] = None, *, config: Optional[TraceConfig] = None
+    ) -> None:
+        self._config = config if config is not None else TraceConfig()
         self._span_filter = span_filter
 
     def on_start(self, span: Span, parent_context: Optional[Context] = None) -> None:
@@ -56,12 +62,14 @@ class OpenInferenceSpanProcessor(SpanProcessor):
             if not span.attributes:
                 return
 
-            # Get the openinference attributes from the span
-            openinference_attributes_iter = get_attributes(span.attributes)
-            openinference_attributes = dict(openinference_attributes_iter)
-
-            # Combine the attributes with the openinference attributes
-            span._attributes = {**span.attributes, **openinference_attributes}
+            attributes = dict(span.attributes)
+            for key, value in get_attributes(span.attributes):
+                masked_value = self._config.mask(key, value)
+                if masked_value is None:
+                    attributes.pop(key, None)
+                else:
+                    attributes[key] = masked_value
+            span._attributes = attributes
             if not span.status.status_code == StatusCode.ERROR:
                 span._status = Status(status_code=StatusCode.OK)
             # Determine if the span should be exported
